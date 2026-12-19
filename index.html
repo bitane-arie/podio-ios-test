@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>פודיו – בדיקת השמעה</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="פודיו בדיקה">
+<meta name="theme-color" content="#0e101e">
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: max(16px, env(safe-area-inset-top)) 16px 32px; background: #0e101e; color: #eef; font: 16px/1.5 -apple-system, system-ui, sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .muted { color: #99a; font-size: 13px; }
+  .card { background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.12); border-radius: 18px; padding: 14px; margin: 12px 0; }
+  button { font: inherit; color: #fff; background: #3b4699; border: 0; border-radius: 14px; padding: 10px 14px; margin: 4px 0; width: 100%; }
+  button.alt { background: rgba(255,255,255,.12); }
+  #now { font-weight: 600; }
+  #log { font: 12px/1.4 ui-monospace, monospace; white-space: pre-wrap; direction: ltr; text-align: left; max-height: 40vh; overflow: auto; }
+</style>
+</head>
+<body>
+  <h1>פודיו – בדיקת השמעה באייפון</h1>
+  <div class="muted" id="mode"></div>
+
+  <div class="card">
+    <div class="muted">מנגן עכשיו</div>
+    <div id="now">כלום</div>
+    <div class="muted" id="pos"></div>
+    <button id="station">כניסה לתחנה (נחיתה באמצע פרק)</button>
+    <button class="alt" id="restart">מההתחלה</button>
+    <button class="alt" id="toggle">עצירה / המשך</button>
+    <button class="alt" id="nearEnd">קפיצה ל-20 שניות לפני הסוף (לתרחיש ד)</button>
+  </div>
+
+  <div class="card">
+    <div class="muted">תרחיש ו: כניסה מאמצע הפרק בכל שרת</div>
+    <div id="hosts"></div>
+  </div>
+
+  <div class="card">
+    <div class="muted">יומן אירועים (נשמר גם אחרי סגירה)</div>
+    <button class="alt" id="copy">העתקת היומן</button>
+    <button class="alt" id="clear">ניקוי היומן</button>
+    <div id="log"></div>
+  </div>
+
+<script>
+// Three real Hebrew episodes from three hosting services (from the skip-time list).
+const EPISODES = [
+  { show: 'גם כן תרבות', host: 'Omny', url: 'https://traffic.omny.fm/d/clips/23f697a0-7e6a-4e96-a223-a82c00962b12/a34f9fe5-d862-4a0e-bb6f-a919008d5a5c/ed6bb7db-32ec-484f-8bd9-b51c0088f4e3/audio.mp3?utm_source=Podcast&in_playlist=f92f3786-f979-4266-a3a5-a919008d5a62' },
+  { show: 'דף יומי מבית אתר סיני', host: 'Anchor', url: 'https://anchor.fm/s/7a8916b8/podcast/play/131116591/https%3A%2F%2Fd3ctxlq1ktw2nl.cloudfront.net%2Fstaging%2F2026-11-10%2F76771340-71a3-30a1-32bc-595bb9252fbc.mp3' },
+  { show: 'הפודיום', host: 'Megaphone', url: 'https://traffic.megaphone.fm/POLTD2772547759.mp3' },
+];
+
+const audio = new Audio();
+audio.preload = 'none';
+let current = -1;
+let seekStartedAt = 0;
+
+const $ = (id) => document.getElementById(id);
+const LOG_KEY = 'podio-test-log';
+function log(msg) {
+  const line = new Date().toLocaleTimeString('he-IL', { hour12: false }) + '  ' + msg;
+  const all = (localStorage.getItem(LOG_KEY) || '') + line + '\n';
+  localStorage.setItem(LOG_KEY, all.slice(-20000));
+  $('log').textContent = all;
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+const standalone = window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+$('mode').textContent = (standalone ? 'מצב: ממסך הבית' : 'מצב: בתוך ספארי') + ' · ' + navigator.userAgent.match(/OS [\d_]+/)?.[0]?.replace(/_/g, '.') ;
+$('log').textContent = localStorage.getItem(LOG_KEY) || '';
+log('opened, standalone=' + standalone);
+
+function fmt(s) { if (!isFinite(s)) return '?'; const m = Math.floor(s / 60); return m + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
+
+function setMeta(ep) {
+  $('now').textContent = ep.show + ' (' + ep.host + ')';
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: ep.show, artist: 'פודיו · תחנת בדיקה', album: ep.host,
+      artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }],
+    });
+  }
+}
+
+// Play episode i. mid=true lands at a random point between 25% and 75%.
+function playEpisode(i, mid) {
+  current = i;
+  const ep = EPISODES[i];
+  setMeta(ep);
+  audio.src = ep.url;
+  log('load #' + i + ' ' + ep.host + (mid ? ' (mid)' : ' (from 0)'));
+  seekStartedAt = performance.now();
+  if (mid) {
+    audio.addEventListener('loadedmetadata', () => {
+      const t = audio.duration * (0.25 + Math.random() * 0.5);
+      audio.currentTime = t;
+      log('seek to ' + fmt(t) + ' of ' + fmt(audio.duration));
+    }, { once: true });
+  }
+  audio.play().catch((e) => log('play() rejected: ' + e.name));
+}
+
+audio.addEventListener('playing', () => {
+  if (seekStartedAt) { log('audio started after ' + Math.round(performance.now() - seekStartedAt) + ' ms'); seekStartedAt = 0; }
+  else log('playing');
+});
+audio.addEventListener('ended', () => { log('ended #' + current); playEpisode((current + 1) % EPISODES.length, false); });
+['pause', 'waiting', 'stalled', 'error'].forEach((ev) => audio.addEventListener(ev, () => log(ev + (ev === 'error' && audio.error ? ' code ' + audio.error.code : ''))));
+document.addEventListener('visibilitychange', () => log('visibility ' + document.visibilityState));
+setInterval(() => { $('pos').textContent = fmt(audio.currentTime) + ' / ' + fmt(audio.duration); }, 1000);
+
+if ('mediaSession' in navigator) {
+  navigator.mediaSession.setActionHandler('play', () => { log('lock-screen play'); audio.play().catch((e) => log('play() rejected: ' + e.name)); });
+  navigator.mediaSession.setActionHandler('pause', () => { log('lock-screen pause'); audio.pause(); });
+  navigator.mediaSession.setActionHandler('nexttrack', () => { log('lock-screen next'); playEpisode((current + 1) % EPISODES.length, false); });
+}
+
+$('station').onclick = () => playEpisode(0, true);
+$('restart').onclick = () => { if (current >= 0) { audio.currentTime = 0; log('restart'); audio.play(); } };
+$('toggle').onclick = () => { if (audio.paused) audio.play(); else audio.pause(); };
+$('nearEnd').onclick = () => { if (isFinite(audio.duration)) { audio.currentTime = audio.duration - 20; log('jump near end'); } };
+EPISODES.forEach((ep, i) => {
+  const b = document.createElement('button');
+  b.className = 'alt';
+  b.textContent = ep.host + ': ' + ep.show;
+  b.onclick = () => playEpisode(i, true);
+  $('hosts').appendChild(b);
+});
+$('copy').onclick = () => navigator.clipboard.writeText(localStorage.getItem(LOG_KEY) || '').then(() => log('log copied'));
+$('clear').onclick = () => { localStorage.removeItem(LOG_KEY); $('log').textContent = ''; };
+</script>
+</body>
+</html>
