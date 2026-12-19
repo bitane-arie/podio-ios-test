@@ -33,7 +33,7 @@
     <button id="station">כניסה לתחנה (נחיתה באמצע פרק)</button>
     <button class="alt" id="restart">מההתחלה</button>
     <button class="alt" id="toggle">עצירה / המשך</button>
-    <button class="alt" id="nearEnd">קפיצה ל-20 שניות לפני הסוף (לתרחיש ד)</button>
+    <button class="alt" id="nearEnd">קפיצה ל-40 שניות לפני הסוף (לתרחיש ד)</button>
   </div>
 
   <div class="card">
@@ -56,10 +56,18 @@ const EPISODES = [
   { show: 'הפודיום', host: 'Megaphone', url: 'https://traffic.megaphone.fm/POLTD2772547759.mp3' },
 ];
 
-const audio = new Audio();
-audio.preload = 'none';
-let current = -1;
+// Version 2: two audio elements. Both are "unlocked" by the first tap, and the next
+// episode is preloaded ~30s before the current one ends, so the switch in the
+// background needs no new user gesture and no fresh network start.
+const players = [new Audio(), new Audio()];
+players.forEach((p) => { p.preload = 'none'; });
+let active = 0;              // index into players
+let current = -1;            // index into EPISODES playing on the active element
+let nextPrepared = false;
 let seekStartedAt = 0;
+let unlocked = false;
+const A = () => players[active];
+const B = () => players[1 - active];
 
 const $ = (id) => document.getElementById(id);
 const LOG_KEY = 'podio-test-log';
@@ -72,9 +80,9 @@ function log(msg) {
 }
 
 const standalone = window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
-$('mode').textContent = (standalone ? 'מצב: ממסך הבית' : 'מצב: בתוך ספארי') + ' · ' + navigator.userAgent.match(/OS [\d_]+/)?.[0]?.replace(/_/g, '.') ;
+$('mode').textContent = 'v2 · ' + (standalone ? 'מצב: ממסך הבית' : 'מצב: בתוך ספארי') + ' · ' + navigator.userAgent.match(/OS [\d_]+/)?.[0]?.replace(/_/g, '.');
 $('log').textContent = localStorage.getItem(LOG_KEY) || '';
-log('opened, standalone=' + standalone);
+log('opened v2, standalone=' + standalone);
 
 function fmt(s) { if (!isFinite(s)) return '?'; const m = Math.floor(s / 60); return m + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
 
@@ -88,48 +96,119 @@ function setMeta(ep) {
   }
 }
 
-// Play episode i. mid=true lands at a random point between 25% and 75%.
+// A short silent WAV, built in memory, used only to unlock the second player.
+function silentWav(seconds) {
+  const rate = 8000, n = Math.floor(rate * seconds), buf = new ArrayBuffer(44 + n), v = new DataView(buf);
+  const str = (o, t) => [...t].forEach((c, k) => v.setUint8(o + k, c.charCodeAt(0)));
+  str(0, 'RIFF'); v.setUint32(4, 36 + n, true); str(8, 'WAVE'); str(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+  str(36, 'data'); v.setUint32(40, n, true);
+  for (let k = 0; k < n; k++) v.setUint8(44 + k, 128);
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+// Called inside the first user tap: play/pause both elements once so iOS lets
+// us call play() on either of them later, also from the background.
+function unlock() {
+  if (unlocked) return;
+  unlocked = true;
+  const silent = URL.createObjectURL(silentWav(0.2));
+  const other = B();
+  other.src = silent;
+  other.play().then(() => { other.pause(); log('player B unlocked'); }).catch((e) => log('unlock B: ' + e.name));
+}
+
+function safePlay(p, why) {
+  p.play().catch((e) => log('play() rejected (' + why + '): ' + e.name));
+}
+
 function playEpisode(i, mid) {
   current = i;
+  nextPrepared = false;
   const ep = EPISODES[i];
+  const p = A();
   setMeta(ep);
-  audio.src = ep.url;
-  log('load #' + i + ' ' + ep.host + (mid ? ' (mid)' : ' (from 0)'));
+  p.src = ep.url;
+  log('load #' + i + ' ' + ep.host + (mid ? ' (mid)' : ' (from 0)') + ' on player ' + active);
   seekStartedAt = performance.now();
   if (mid) {
-    audio.addEventListener('loadedmetadata', () => {
-      const t = audio.duration * (0.25 + Math.random() * 0.5);
-      audio.currentTime = t;
-      log('seek to ' + fmt(t) + ' of ' + fmt(audio.duration));
+    p.addEventListener('loadedmetadata', () => {
+      const t = p.duration * (0.25 + Math.random() * 0.5);
+      p.currentTime = t;
+      log('seek to ' + fmt(t) + ' of ' + fmt(p.duration));
     }, { once: true });
   }
-  audio.play().catch((e) => log('play() rejected: ' + e.name));
+  safePlay(p, 'load');
 }
 
-audio.addEventListener('playing', () => {
-  if (seekStartedAt) { log('audio started after ' + Math.round(performance.now() - seekStartedAt) + ' ms'); seekStartedAt = 0; }
-  else log('playing');
+// Preload the next episode on the idle element.
+function prepareNext() {
+  nextPrepared = true;
+  const n = (current + 1) % EPISODES.length;
+  const q = B();
+  q.preload = 'auto';
+  q.src = EPISODES[n].url;
+  q.load();
+  log('preloading #' + n + ' on player ' + (1 - active));
+}
+
+// Switch to the preloaded element: no new src, just play().
+function switchToNext() {
+  const n = (current + 1) % EPISODES.length;
+  const old = A();
+  active = 1 - active;
+  current = n;
+  nextPrepared = false;
+  setMeta(EPISODES[n]);
+  seekStartedAt = performance.now();
+  log('switch to #' + n + ' on player ' + active);
+  safePlay(A(), 'switch');
+  old.pause();
+}
+
+players.forEach((p, idx) => {
+  const mine = () => idx === active;
+  p.addEventListener('playing', () => {
+    if (!mine()) return;
+    if (seekStartedAt) { log('audio started after ' + Math.round(performance.now() - seekStartedAt) + ' ms'); seekStartedAt = 0; }
+    else log('playing');
+  });
+  p.addEventListener('timeupdate', () => {
+    if (!mine() || !isFinite(p.duration)) return;
+    const left = p.duration - p.currentTime;
+    if (left < 30 && !nextPrepared) prepareNext();
+  });
+  p.addEventListener('ended', () => { if (mine()) { log('ended #' + current); switchToNext(); } });
+  ['pause', 'waiting', 'stalled', 'error'].forEach((ev) => p.addEventListener(ev, () => {
+    if (mine()) log(ev + (ev === 'error' && p.error ? ' code ' + p.error.code : ''));
+  }));
 });
-audio.addEventListener('ended', () => { log('ended #' + current); playEpisode((current + 1) % EPISODES.length, false); });
-['pause', 'waiting', 'stalled', 'error'].forEach((ev) => audio.addEventListener(ev, () => log(ev + (ev === 'error' && audio.error ? ' code ' + audio.error.code : ''))));
 document.addEventListener('visibilitychange', () => log('visibility ' + document.visibilityState));
-setInterval(() => { $('pos').textContent = fmt(audio.currentTime) + ' / ' + fmt(audio.duration); }, 1000);
+setInterval(() => { $('pos').textContent = fmt(A().currentTime) + ' / ' + fmt(A().duration); }, 1000);
 
 if ('mediaSession' in navigator) {
-  navigator.mediaSession.setActionHandler('play', () => { log('lock-screen play'); audio.play().catch((e) => log('play() rejected: ' + e.name)); });
-  navigator.mediaSession.setActionHandler('pause', () => { log('lock-screen pause'); audio.pause(); });
-  navigator.mediaSession.setActionHandler('nexttrack', () => { log('lock-screen next'); playEpisode((current + 1) % EPISODES.length, false); });
+  navigator.mediaSession.setActionHandler('play', () => {
+    log('lock-screen play (readyState ' + A().readyState + ')');
+    safePlay(A(), 'lock');
+  });
+  navigator.mediaSession.setActionHandler('pause', () => { log('lock-screen pause'); A().pause(); });
+  navigator.mediaSession.setActionHandler('nexttrack', () => {
+    log('lock-screen next');
+    if (!nextPrepared) prepareNext();
+    switchToNext();
+  });
 }
 
-$('station').onclick = () => playEpisode(0, true);
-$('restart').onclick = () => { if (current >= 0) { audio.currentTime = 0; log('restart'); audio.play(); } };
-$('toggle').onclick = () => { if (audio.paused) audio.play(); else audio.pause(); };
-$('nearEnd').onclick = () => { if (isFinite(audio.duration)) { audio.currentTime = audio.duration - 20; log('jump near end'); } };
+$('station').onclick = () => { unlock(); playEpisode(0, true); };
+$('restart').onclick = () => { if (current >= 0) { A().currentTime = 0; log('restart'); safePlay(A(), 'restart'); } };
+$('toggle').onclick = () => { if (A().paused) safePlay(A(), 'toggle'); else A().pause(); };
+$('nearEnd').onclick = () => { const p = A(); if (isFinite(p.duration)) { p.currentTime = p.duration - 40; log('jump to 40s before end'); } };
 EPISODES.forEach((ep, i) => {
   const b = document.createElement('button');
   b.className = 'alt';
   b.textContent = ep.host + ': ' + ep.show;
-  b.onclick = () => playEpisode(i, true);
+  b.onclick = () => { unlock(); playEpisode(i, true); };
   $('hosts').appendChild(b);
 });
 $('copy').onclick = () => navigator.clipboard.writeText(localStorage.getItem(LOG_KEY) || '').then(() => log('log copied'));
